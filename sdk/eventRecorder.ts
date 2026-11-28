@@ -1,274 +1,174 @@
-import { domToJpeg } from 'modern-screenshot';
 import { v4 as uuidv4 } from 'uuid';
 
-import { getCachedBase64, post, throttle } from './feature';
+export type BehaviorEvent = {
+  schema_version: 1;
+  event_id: string;
+  event_name: string;
+  occurred_at: string;
+  sent_at?: string;
+  project_id: string;
+  environment: string;
+  platform: 'web';
+  sdk: { name: 'dajava-behavior'; version: string };
+  session_id: string;
+  anonymous_id: string;
+  user_id: string | null;
+  sequence: number;
+  context: { url: string; screen_name?: string; locale: string; viewport: { width: number; height: number } };
+  properties: Record<string, unknown>;
+};
 
-interface IMouseEventData {
-  eventId: string;
-  sessionId: string;
-  pageUrl: string;
-  memberSerialNumber: string;
-  timestamp: number;
-  browserWidth: number;
-  clientX: number;
-  clientY: number;
-  scrollY: number;
-  scrollHeight: number;
-  viewportHeight: number;
+export interface BehaviorSdkOptions {
+  projectId: string;
+  endpoint: string;
+  environment?: string;
+  flushIntervalMs?: number;
+  maxBatchEvents?: number;
+  maxBatchBytes?: number;
+  maxQueueEvents?: number;
+  autoCapture?: boolean;
+  enabled?: boolean;
+  fetcher?: typeof fetch;
+  onError?: (error: unknown) => void;
 }
 
-interface IClickEventData {
-  eventId: string;
-  sessionId: string;
-  pageUrl: string;
-  memberSerialNumber: string;
-  timestamp: number;
-  browserWidth: number;
-  clientX: number;
-  clientY: number;
-  scrollY: number;
-  scrollHeight: number;
-  viewportHeight: number;
-  tag: string;
-}
-
-interface IScrollEventData {
-  eventId: string;
-  sessionId: string;
-  pageUrl: string;
-  memberSerialNumber: string;
-  timestamp: number;
-  browserWidth: number;
-  scrollY: number;
-  scrollHeight: number;
-  viewportHeight: number;
-}
-
-interface IUserEventRecorderConstructorParams {
-  memberSerialNumber: string;
-}
+const SDK_VERSION = '1.0.0';
+const STORAGE_KEY = 'dajava.behavior.anonymousId';
 
 export class UserEventRecorder {
-  private isRecording: boolean = false;
-  private throttleDelay: number = 200;
-  private sessionId: string;
-  private memberSerialNumber: string;
-  private lastUrl: string = '';
-  private observer: MutationObserver | null = null;
+  private readonly sessionId = uuidv4();
+  private readonly anonymousId: string;
+  private readonly queue: BehaviorEvent[] = [];
+  private readonly options: Required<Omit<BehaviorSdkOptions, 'fetcher' | 'onError'>> & Pick<BehaviorSdkOptions, 'fetcher' | 'onError'>;
+  private sequence = 0;
+  private userId: string | null = null;
+  private timer: ReturnType<typeof setInterval> | null = null;
+  private started = false;
+  private consent = true;
+  private busy = false;
+  private routeObserver: MutationObserver | null = null;
+  private lastUrl = '';
 
-  constructor(
-    { memberSerialNumber }: IUserEventRecorderConstructorParams = {
-      memberSerialNumber: '5_team_testSerial',
-    },
-  ) {
-    this.sessionId = uuidv4();
-    this.memberSerialNumber = memberSerialNumber;
+  constructor(options: BehaviorSdkOptions) {
+    if (!options.projectId || !options.endpoint) throw new Error('projectId and endpoint are required');
+    this.options = {
+      projectId: options.projectId,
+      endpoint: options.endpoint,
+      environment: options.environment ?? 'production',
+      flushIntervalMs: options.flushIntervalMs ?? 1000,
+      maxBatchEvents: options.maxBatchEvents ?? 50,
+      maxBatchBytes: options.maxBatchBytes ?? 256 * 1024,
+      maxQueueEvents: options.maxQueueEvents ?? 500,
+      autoCapture: options.autoCapture ?? true,
+      enabled: options.enabled ?? true,
+      fetcher: options.fetcher,
+      onError: options.onError,
+    };
+    let id = '';
+    try {
+      id = localStorage.getItem(STORAGE_KEY) ?? '';
+      if (!id) { id = uuidv4(); localStorage.setItem(STORAGE_KEY, id); }
+    } catch { id = uuidv4(); }
+    this.anonymousId = id;
   }
 
-  private handleMouseMove = throttle((e: PointerEvent) => {
-    const eventData: IMouseEventData = {
-      eventId: uuidv4(),
-      sessionId: this.sessionId,
-      pageUrl: window.location.href,
-      memberSerialNumber: this.memberSerialNumber,
-      timestamp: Date.now(),
-      browserWidth: window.innerWidth,
-      clientX: e.clientX,
-      clientY: e.clientY,
-      scrollY: window.scrollY,
-      scrollHeight: document.documentElement.scrollHeight,
-      viewportHeight: window.innerHeight,
-    };
-
-    post('/v1/logs/movement', eventData).catch((error) => {
-      console.error('Failed to send movement data:', error);
-    });
-  }, this.throttleDelay);
-
-  private handleTouchMove = throttle((e: TouchEvent) => {
-    const eventData: IMouseEventData = {
-      eventId: uuidv4(),
-      sessionId: this.sessionId,
-      pageUrl: window.location.href,
-      memberSerialNumber: this.memberSerialNumber,
-      timestamp: Date.now(),
-      browserWidth: window.innerWidth,
-      clientX: e.touches[0].clientX,
-      clientY: e.touches[0].clientY,
-      scrollY: window.scrollY,
-      scrollHeight: document.documentElement.scrollHeight,
-      viewportHeight: window.innerHeight,
-    };
-
-    post('/v1/logs/movement', eventData).catch((error) => {
-      console.error('Failed to send movement data:', error);
-    });
-  }, this.throttleDelay);
-
-  private handleClick = (e: MouseEvent) => {
-    const target = e.target as HTMLElement;
-    const eventData: IClickEventData = {
-      eventId: uuidv4(),
-      sessionId: this.sessionId,
-      pageUrl: window.location.href,
-      memberSerialNumber: this.memberSerialNumber,
-      timestamp: Date.now(),
-      browserWidth: window.innerWidth,
-      clientX: e.clientX,
-      clientY: e.clientY,
-      scrollY: window.scrollY,
-      scrollHeight: document.documentElement.scrollHeight,
-      viewportHeight: window.innerHeight,
-      tag: `${target.tagName.toLowerCase()}${target.id ? ` #${target.id}` : ''}${target.className ? ` .${target.className}` : ''}`,
-    };
-
-    post('/v1/logs/click', eventData).catch((error) => {
-      console.error('Failed to send click data:', error);
-    });
-  };
-  private handleScroll = throttle(() => {
-    const eventData: IScrollEventData = {
-      eventId: uuidv4(),
-      sessionId: this.sessionId,
-      pageUrl: window.location.href,
-      memberSerialNumber: this.memberSerialNumber,
-      timestamp: Date.now(),
-      browserWidth: window.innerWidth,
-      scrollY: window.scrollY,
-      scrollHeight: document.documentElement.scrollHeight,
-      viewportHeight: window.innerHeight,
-    };
-
-    post('/v1/logs/scroll', eventData).catch((error) => {
-      console.error('Failed to send scroll data:', error);
-    });
-  }, this.throttleDelay);
-
-  public startRecording() {
-    if (this.isRecording) return;
-    this.isRecording = true;
-
-    this.observer = new MutationObserver((mutations) => {
-      mutations.forEach((mutation) => {
-        if (mutation.type === 'childList' && mutation.addedNodes.length > 0) {
-          const currentUrl = window.location.href;
-          if (currentUrl !== this.lastUrl) {
-            this.lastUrl = currentUrl;
-            this.captureScreenshot();
-          }
-        }
-      });
-    });
-
-    this.observer.observe(document.body, { childList: true, subtree: true });
-
-    document.addEventListener('pointermove', this.handleMouseMove);
-    document.addEventListener('touchmove', this.handleTouchMove);
-    document.addEventListener('click', this.handleClick);
-    window.addEventListener('scroll', this.handleScroll);
+  startRecording() {
+    if (this.started || !this.options.enabled) return;
+    this.started = true;
+    this.timer = setInterval(() => { void this.flush(); }, this.options.flushIntervalMs);
+    window.addEventListener('pagehide', this.handlePageHide);
+    document.addEventListener('visibilitychange', this.handleVisibility);
+    if (this.options.autoCapture) this.startAutoCapture();
   }
 
-  private captureScreenshot() {
-    setTimeout(async () => {
-      const images = Array.from(document.querySelectorAll('img'));
-
-      const imgPromises = images.map(async (img) => {
-        const imageUrl = img.getAttribute('data-src') || img.src;
-
-        if (!imageUrl || !imageUrl.includes('https') || imageUrl.includes('localhost')) {
-          return;
-        }
-
-        try {
-          if (img.getAttribute('data-src')) {
-            img.setAttribute('data-src', await getCachedBase64(imageUrl));
-          } else {
-            img.src = await getCachedBase64(imageUrl);
-          }
-        } catch (error) {
-          console.log(error);
-          return;
-        }
-      });
-
-      const elements = Array.from(document.querySelectorAll<HTMLElement>('*'));
-
-      const bgPromises = elements.map(async (el) => {
-        const style = window.getComputedStyle(el);
-        const bgImage = style.backgroundImage;
-
-        if (!bgImage || bgImage === 'none') {
-          return;
-        }
-
-        const urlMatch = bgImage.match(/url\(["']?([^"')]+)["']?\)/);
-        if (urlMatch && urlMatch[1]) {
-          const imageUrl = urlMatch[1];
-
-          try {
-            const base64Url = await getCachedBase64(imageUrl);
-            el.style.backgroundImage = `url('${base64Url}')`;
-          } catch (error) {
-            console.error(error);
-          }
-        }
-      });
-
-      await Promise.all([...imgPromises, ...bgPromises]).catch(() => null);
-
-      domToJpeg(document.body, {
-        fetch: {
-          requestInit: {
-            mode: 'cors',
-            cache: 'no-cache',
-          },
-          bypassingCache: true,
-        },
-        filter: (node) => {
-          if (node.nodeName === 'IFRAME' || node.nodeName === 'NOSCRIPT') {
-            return false;
-          }
-          return true;
-        },
-        backgroundColor: '#ffffff',
-        quality: 1,
-        style: {
-          backgroundColor: '#ffffff',
-          width: '100%',
-          height: '100%',
-        },
-      })
-        .then((res) => {
-          const formData = new FormData();
-          const blob = new Blob([res], { type: 'image/jpeg' });
-          formData.append('imageFile', blob, `${this.memberSerialNumber}_screenshot.jpeg`);
-          formData.append('serialNumber', this.memberSerialNumber);
-          formData.append('pageUrl', window.location.href);
-
-          post('/v1/register/page-capture', formData).catch((error) => {
-            console.error('Failed to send screenshot:', error);
-          });
-        })
-        .catch(() => null);
-    }, 2000);
+  track(eventName: string, properties: Record<string, unknown> = {}) {
+    if (!this.started || !this.consent || !eventName) return;
+    const event: BehaviorEvent = {
+      schema_version: 1, event_id: uuidv4(), event_name: eventName, occurred_at: new Date().toISOString(),
+      project_id: this.options.projectId, environment: this.options.environment, platform: 'web',
+      sdk: { name: 'dajava-behavior', version: SDK_VERSION }, session_id: this.sessionId,
+      anonymous_id: this.anonymousId, user_id: this.userId, sequence: ++this.sequence,
+      context: { url: this.sanitizedUrl(), locale: navigator.language, viewport: { width: innerWidth, height: innerHeight } },
+      properties,
+    };
+    this.queue.push(event);
+    if (this.queue.length > this.options.maxQueueEvents) this.queue.splice(0, this.queue.length - this.options.maxQueueEvents);
+    if (this.batchReady()) void this.flush();
   }
 
-  public stopRecording() {
-    if (!this.isRecording) return;
+  identify(userId: string | null) { this.userId = userId; }
+  screen(name: string, properties: Record<string, unknown> = {}) { this.track('screen.view', { ...properties, screen_name: name }); }
+  setConsent(granted: boolean) {
+    this.consent = granted;
+    if (!granted) this.queue.length = 0;
+  }
 
-    post(`/v1/logs/end/${this.sessionId}`, { sessionId: this.sessionId }).catch((error) => {
-      console.error('Failed to send stop data:', error);
-    });
+  async flush() {
+    if (this.busy || !this.consent || !this.queue.length) return;
+    this.busy = true;
+    let batch: BehaviorEvent[] = [];
+    try {
+      batch = this.takeBatch();
+      const events = batch.map((event) => ({ ...event, sent_at: new Date().toISOString() }));
+      const response = await (this.options.fetcher ?? fetch)(this.options.endpoint, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ events }), credentials: 'include', keepalive: true,
+      });
+      if (!response.ok) throw new Error(`Behavior SDK request failed (${response.status})`);
+    } catch (error) {
+      this.queue.unshift(...batch);
+      this.options.onError?.(error);
+    } finally { this.busy = false; }
+  }
 
-    this.isRecording = false;
-    document.removeEventListener('pointermove', this.handleMouseMove);
-    document.removeEventListener('touchmove', this.handleTouchMove);
-    document.removeEventListener('click', this.handleClick);
-    window.removeEventListener('scroll', this.handleScroll);
-
-    if (this.observer) {
-      this.observer.disconnect();
-      this.observer = null;
+  stopRecording() {
+    if (!this.started) return;
+    this.started = false;
+    if (this.timer) clearInterval(this.timer);
+    this.timer = null;
+    window.removeEventListener('pagehide', this.handlePageHide);
+    document.removeEventListener('visibilitychange', this.handleVisibility);
+    this.routeObserver?.disconnect(); this.routeObserver = null;
+    if (this.options.autoCapture) {
+      document.removeEventListener('click', this.handleClick, true);
+      window.removeEventListener('scroll', this.handleScroll);
     }
+    void this.flush();
   }
+
+  private takeBatch() {
+    const batch: BehaviorEvent[] = [];
+    let size = 2;
+    while (this.queue.length && batch.length < this.options.maxBatchEvents) {
+      const event = this.queue[0];
+      const nextSize = JSON.stringify(event).length + 1;
+      if (batch.length && size + nextSize > this.options.maxBatchBytes) break;
+      batch.push(this.queue.shift()!); size += nextSize;
+    }
+    return batch;
+  }
+  private batchReady() { return this.queue.length >= this.options.maxBatchEvents || JSON.stringify(this.queue[0]).length >= this.options.maxBatchBytes; }
+  private sanitizedUrl() { const url = new URL(location.href); url.search = ''; url.hash = ''; return url.toString(); }
+  private handlePageHide = () => { void this.flush(); };
+  private handleVisibility = () => { if (document.visibilityState === 'hidden') void this.flush(); };
+  private startAutoCapture() {
+    document.addEventListener('click', this.handleClick, true);
+    window.addEventListener('scroll', this.handleScroll, { passive: true });
+    this.lastUrl = this.sanitizedUrl();
+    this.routeObserver = new MutationObserver(() => {
+      const url = this.sanitizedUrl();
+      if (url !== this.lastUrl) { this.lastUrl = url; this.screen(document.title || url); }
+    });
+    this.routeObserver.observe(document.documentElement, { childList: true, subtree: true });
+    this.screen(document.title || location.pathname);
+  }
+  private handleClick = (event: MouseEvent) => {
+    const el = event.target instanceof Element ? event.target.closest('button,a,[role="button"]') : null;
+    if (!el || el.closest('[data-dajava-ignore]')) return;
+    const tag = el.tagName.toLowerCase();
+    const id = el.id ? `#${el.id}` : '';
+    const classes = typeof el.className === 'string' ? el.className.trim().split(/\s+/).slice(0, 2).map((x) => `.${x}`).join('') : '';
+    this.track('ui.click', { target: `${tag}${id}${classes}` });
+  };
+  private handleScroll = () => this.track('ui.scroll', { scroll_y: Math.round(window.scrollY), scroll_height: document.documentElement.scrollHeight });
 }
